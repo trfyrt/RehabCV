@@ -1,0 +1,11 @@
+# RehabVision — Requirements
+# pip install -r requirements_rehab.txt
+
+opencv-python>=4.8.0
+numpy>=1.24.0
+mediapipe>=0.10.0       # Backend fallback (tanpa model .pth)
+
+# Opsional — jika pakai model ViT .pth
+torch>=2.0.0
+torchvision>=0.15.0
+einops>=0.7.0
