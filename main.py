@@ -1,16 +1,43 @@
 """
 RehabVision — Realtime Pose Estimation untuk Rehabilitasi
 ==========================================================
-Sistem deteksi pose realtime menggunakan MediaPipe dengan:
+Sistem deteksi pose realtime menggunakan ViTPose (Vision Transformer) dengan:
 - Deteksi 17 keypoint COCO secara realtime dari kamera
+- Person detector: YOLOv8n (Ultralytics) — top-down pipeline
+- Pose estimator: ViTPose-Base (HuggingFace Transformers)
 - Analisis sudut sendi (bahu, siku, lutut, pinggul)
 - Sesi latihan dengan hitungan repetisi otomatis
 - Feedback visual dan status postur
 - UI klinis yang bersih dan informatif
 
+Instalasi dependensi (jalankan sekali):
+  # 1. OpenCV (wajib versi GUI, bukan headless)
+  pip install opencv-python numpy pillow
+
+  # 2. PyTorch (pilih salah satu sesuai hardware):
+  #    CPU only:
+  pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+  #    GPU (CUDA 11.8):
+  pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118
+  #    GPU (CUDA 12.1):
+  pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+
+  # 3. HuggingFace Transformers >= 4.45 (berisi ViTPose)
+  pip install "transformers>=4.45.0" accelerate
+
+  # 4. Ultralytics YOLO (person detector)
+  pip install ultralytics
+
+  # Catatan performa:
+  #   CPU  → ~3-8 FPS  (real-time kurang optimal)
+  #   GPU  → ~15-30 FPS (disarankan)
+  #   Model lebih cepat: ganti MODEL_NAME ke "usyd-community/vitpose-small-simple"
+
 Penggunaan:
-  python main.py
-  python main.py --camera 0 --width 1280 --height 720
+  python main_vitpose.py
+  python main_vitpose.py --camera 0 --width 1280 --height 720
+  python main_vitpose.py --device cuda   # paksa GPU
+  python main_vitpose.py --device cpu    # paksa CPU
 
 Kontrol keyboard:
   q / ESC  : Keluar
@@ -18,9 +45,10 @@ Kontrol keyboard:
   r        : Reset sesi
   1-5      : Pilih mode latihan
 
-Dependensi:
-  pip install opencv-python mediapipe numpy
-  (PENTING: gunakan opencv-python, BUKAN opencv-python-headless)
+Model ViTPose yang tersedia (HuggingFace):
+  usyd-community/vitpose-base-simple    ← default, akurasi baik
+  usyd-community/vitpose-small-simple   ← lebih cepat, akurasi sedikit turun
+  usyd-community/vitpose-plus-base-coco ← akurasi terbaik, lebih lambat
 """
 
 import argparse
@@ -63,13 +91,48 @@ def _check_and_fix_opencv():
 _check_and_fix_opencv()
 import cv2
 
-# ── Import MediaPipe ──────────────────────────────────────────
-try:
-    import mediapipe as mp
-except ImportError:
-    print("\n[ERROR] MediaPipe tidak ditemukan.")
-    print("  Install dengan: pip install mediapipe")
-    sys.exit(1)
+# ── Cek dependensi ViTPose saat startup ──────────────────────
+def _check_vitpose_deps():
+    missing = []
+    try:
+        import torch          # noqa: F401
+    except ImportError:
+        missing.append("torch")
+    try:
+        import transformers   # noqa: F401
+        try:
+            from packaging.version import Version
+            if Version(transformers.__version__) < Version("4.45.0"):
+                print(f"\n[WARN] transformers versi {transformers.__version__} mungkin "
+                      "tidak mendukung VitPoseForPoseEstimation. "
+                      "Update: pip install 'transformers>=4.45.0'")
+        except ImportError:
+            pass
+    except ImportError:
+        missing.append("transformers>=4.45.0")
+    try:
+        import ultralytics    # noqa: F401
+    except ImportError:
+        missing.append("ultralytics")
+    try:
+        from PIL import Image  # noqa: F401
+    except ImportError:
+        missing.append("pillow")
+
+    if missing:
+        print("\n" + "=" * 62)
+        print("  ERROR: Dependensi ViTPose tidak ditemukan!")
+        print("=" * 62)
+        print("  Install paket berikut:\n")
+        for pkg in missing:
+            print(f"    pip install {pkg}")
+        print("\n  Untuk PyTorch GPU (CUDA 11.8):")
+        print("    pip install torch torchvision "
+              "--index-url https://download.pytorch.org/whl/cu118")
+        print("=" * 62 + "\n")
+        sys.exit(1)
+
+_check_vitpose_deps()
 
 # ══════════════════════════════════════════════════════════════
 # KONSTANTA & KONFIGURASI
@@ -335,49 +398,121 @@ class RehabSession:
 
 
 # ══════════════════════════════════════════════════════════════
-# BACKEND MEDIAPIPE
+# BACKEND VITPOSE
 # ══════════════════════════════════════════════════════════════
 
-class MediaPipeBackend:
-    """Deteksi pose dengan MediaPipe, output COCO 17 keypoint."""
+class ViTPoseBackend:
+    """
+    Deteksi pose dua-tahap (top-down pipeline):
+      1. YOLOv8n  → bounding box orang
+      2. ViTPose  → 17 keypoint COCO per orang
 
-    # MediaPipe landmark index -> COCO 17 index
-    MP_TO_COCO = {
-        0: 0,  2: 1,  5: 2,  7: 3,  8: 4,
-        11: 5, 12: 6, 13: 7, 14: 8, 15: 9, 16: 10,
-        23: 11, 24: 12, 25: 13, 26: 14, 27: 15, 28: 16,
-    }
+    Output sama persis seperti MediaPipeBackend:
+      list of 17 tuples (x_px, y_px, confidence)
+    """
 
-    def __init__(self):
-        mp_pose   = mp.solutions.pose
-        self.pose = mp_pose.Pose(
-            model_complexity=1,
-            enable_segmentation=False,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5,
+    # Model default — bisa diubah via argumen --model
+    DEFAULT_MODEL = "usyd-community/vitpose-base-simple"
+
+    def __init__(self, model_name: str = DEFAULT_MODEL, device: str | None = None):
+        import torch
+        from transformers import VitPoseForPoseEstimation, VitPoseImageProcessor
+        from ultralytics import YOLO
+        from PIL import Image as _PILImage
+
+        # Simpan referensi modul (lazy import sudah selesai di atas)
+        self._torch     = torch
+        self._PILImage  = _PILImage
+
+        # ── Device ──────────────────────────────────────────
+        if device is None:
+            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        else:
+            self.device = device
+        print(f"[INFO] ViTPose backend — device : {self.device}")
+
+        # ── Stage 1: Person detector (YOLOv8n) ──────────────
+        # File yolov8n.pt (~6 MB) diunduh otomatis ke ~/.cache/ultralytics
+        print("[INFO] Memuat YOLOv8n person detector …")
+        self.detector = YOLO("yolov8n.pt")
+        print("[INFO] Person detector siap.")
+
+        # ── Stage 2: ViTPose ─────────────────────────────────
+        # Model (~300 MB) diunduh otomatis ke ~/.cache/huggingface
+        print(f"[INFO] Memuat ViTPose  : {model_name}")
+        print("[INFO] (Unduhan ~300 MB saat pertama kali, harap tunggu …)")
+        self.processor = VitPoseImageProcessor.from_pretrained(model_name)
+        self.model     = VitPoseForPoseEstimation.from_pretrained(model_name)
+        self.model.to(self.device)
+        self.model.eval()
+        print("[INFO] ViTPose siap.")
+
+    # ── Prediksi satu frame ──────────────────────────────────
+    def predict(self, frame: np.ndarray) -> list:
+        """
+        Deteksi pose dari frame BGR.
+        Return: list of 17 tuple (x_pixel, y_pixel, confidence)
+                confidence ∈ [0, 1], sama seperti MediaPipe visibility.
+        """
+        kps = [(0, 0, 0.0)] * 17
+
+        # ── Tahap 1: deteksi orang ───────────────────────────
+        # classes=[0] → hanya kelas "person" pada YOLO COCO
+        det = self.detector(frame, classes=[0], verbose=False)
+        if not det or len(det[0].boxes) == 0:
+            return kps
+
+        # Pilih orang dengan confidence deteksi tertinggi
+        boxes_tensor = det[0].boxes
+        best_idx     = int(boxes_tensor.conf.argmax())
+        xyxy         = boxes_tensor.xyxy[best_idx].cpu().numpy()  # [x1,y1,x2,y2]
+        x1, y1, x2, y2 = float(xyxy[0]), float(xyxy[1]), float(xyxy[2]), float(xyxy[3])
+
+        # Format yang diharapkan VitPoseImageProcessor: [x_min, y_min, width, height]
+        box_xywh = [x1, y1, x2 - x1, y2 - y1]
+
+        # ── Tahap 2: estimasi pose ───────────────────────────
+        rgb     = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        pil_img = self._PILImage.fromarray(rgb)
+
+        # processor menerima:
+        #   images : PIL Image (satu gambar)
+        #   boxes  : [list-of-boxes-per-image]
+        #            → satu gambar, satu orang: [[box_xywh]]
+        inputs = self.processor(
+            images=pil_img,
+            boxes=[[box_xywh]],
+            return_tensors="pt",
+        )
+        inputs = {k: v.to(self.device) for k, v in inputs.items()}
+
+        with self._torch.no_grad():
+            outputs = self.model(**inputs)
+
+        # Post-process → list[list[dict]]
+        #   [image_0][person_0]["keypoints"] : tensor (17, 2)  pixel coords
+        #   [image_0][person_0]["scores"]    : tensor (17,)    confidence
+        pose_results = self.processor.post_process_pose_estimation(
+            outputs,
+            boxes=[[box_xywh]],
         )
 
-    def predict(self, frame: np.ndarray) -> list:
-        """Kembalikan 17 keypoint [(x, y, conf), ...]."""
-        rgb    = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        result = self.pose.process(rgb)
-        H, W   = frame.shape[:2]
+        if not pose_results or not pose_results[0]:
+            return kps
 
-        kps = [(0, 0, 0.0)] * 17
-        if result.pose_landmarks:
-            lms = result.pose_landmarks.landmark
-            for mp_idx, coco_idx in self.MP_TO_COCO.items():
-                if mp_idx < len(lms):
-                    lm = lms[mp_idx]
-                    kps[coco_idx] = (
-                        int(lm.x * W),
-                        int(lm.y * H),
-                        float(lm.visibility),
-                    )
+        person    = pose_results[0][0]
+        keypoints = person["keypoints"].cpu().numpy()   # (17, 2)
+        scores    = person["scores"].cpu().numpy()       # (17,)
+
+        kps = [
+            (int(keypoints[i][0]), int(keypoints[i][1]), float(scores[i]))
+            for i in range(17)
+        ]
         return kps
 
     def close(self):
-        self.pose.close()
+        # HuggingFace model tidak butuh close eksplisit
+        pass
 
 
 # ══════════════════════════════════════════════════════════════
@@ -647,9 +782,12 @@ class RehabApp:
     def __init__(self, args):
         self.args = args
 
-        # Backend MediaPipe
-        print("[INFO] Menggunakan MediaPipe backend")
-        self.backend = MediaPipeBackend()
+        # Backend ViTPose
+        print("[INFO] Menggunakan ViTPose backend (HuggingFace Transformers + YOLOv8)")
+        self.backend = ViTPoseBackend(
+            model_name=args.model,
+            device=args.device if hasattr(args, "device") else None,
+        )
 
         # Sumber video
         src = args.video if args.video else args.camera
@@ -748,11 +886,11 @@ class RehabApp:
             self.ui.draw_panel(frame, self.session, fps, avg_angle)
             self.ui.draw_mode_bar(frame, self.session.mode)
 
-            # Badge "MediaPipe"
-            badge = " MediaPipe "
+            # Badge "ViTPose"
+            badge = " ViTPose "
             bx, by = 8, self.H - 58
             bw     = len(badge) * 8 + 4
-            cv2.rectangle(frame, (bx, by), (bx + bw, by + 16), C["accent"], -1)
+            cv2.rectangle(frame, (bx, by), (bx + bw, by + 16), C["accent2"], -1)
             cv2.putText(frame, badge, (bx + 2, by + 12),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.36, C["bg"], 1, cv2.LINE_AA)
 
@@ -789,7 +927,7 @@ class RehabApp:
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description="RehabVision — Realtime Pose Rehabilitasi (MediaPipe)")
+        description="RehabVision — Realtime Pose Rehabilitasi (ViTPose + YOLOv8)")
     p.add_argument("--camera",  type=int,   default=0,
                    help="Index kamera (default: 0)")
     p.add_argument("--video",   type=str,   default=None,
@@ -804,6 +942,12 @@ def parse_args():
                    help="Simpan sesi ke file .mp4")
     p.add_argument("--mirror",  action="store_true", default=True,
                    help="Mirror horizontal (default: aktif)")
+    p.add_argument("--model",   type=str,
+                   default=ViTPoseBackend.DEFAULT_MODEL,
+                   help="HuggingFace model ID untuk ViTPose "
+                        "(default: usyd-community/vitpose-base-simple)")
+    p.add_argument("--device",  type=str,   default=None,
+                   help="Device PyTorch: 'cuda', 'cpu', atau None=auto (default: None)")
     return p.parse_args()
 
 
